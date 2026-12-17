@@ -2165,12 +2165,16 @@ static void link_state_load(const unsigned char *in)
 }
 #endif
 
-/* A state taken with no link port attached carries the sound resampler
- * after the machine, as the link's block does, so that what follows a
- * loaded state sounds as what followed the save. Little-endian:
+/* A state taken with no link port attached carries, after the machine, what
+ * the libretro part keeps between frames: the counters of the turbo buttons
+ * and the sound resampler (as the link's block carries the resampler), so
+ * that what follows a loaded state is what followed the save: a frame
+ * run again after a load presses a turbo button as it did the first time.
+ * Little-endian:
  *
- *    "GBAU" | u8 resampler | its state, in a field as long as the longest */
-#define AUDIO_STATE_HEADER_SIZE 4
+ *    "GBLR" | u32 turbo A counter | u32 turbo B counter |
+ *    u8 resampler | its state, in a field as long as the longest */
+#define AUDIO_STATE_HEADER_SIZE 12
 #define AUDIO_STATE_CC          1
 #define AUDIO_STATE_BLIPPER     2
 
@@ -2191,8 +2195,13 @@ static void audio_state_save(unsigned char *out)
 
    out[0] = 'G';
    out[1] = 'B';
-   out[2] = 'A';
-   out[3] = 'U';
+   out[2] = 'L';
+   out[3] = 'R';
+   for (unsigned i = 0; i < 4; i++)
+   {
+      out[4 + i] = (unsigned char)(turbo_a_counter >> (8 * i));
+      out[8 + i] = (unsigned char)(turbo_b_counter >> (8 * i));
+   }
    out += AUDIO_STATE_HEADER_SIZE;
 
    memset(out, 0, 1 + audio_state_field_size());
@@ -2209,11 +2218,11 @@ static void audio_state_save(unsigned char *out)
    }
 }
 
-/* Whether the 'len' bytes at 'in' are the resampler's block. */
+/* Whether the 'len' bytes at 'in' are this block. */
 static bool audio_state_block(const unsigned char *in, size_t len)
 {
    return len == audio_state_size()
-       && in[0] == 'G' && in[1] == 'B' && in[2] == 'A' && in[3] == 'U';
+       && in[0] == 'G' && in[1] == 'B' && in[2] == 'L' && in[3] == 'R';
 }
 
 /* A block saved under the other resampler has nothing for this one,
@@ -2221,6 +2230,14 @@ static bool audio_state_block(const unsigned char *in, size_t len)
 static void audio_state_load(const unsigned char *in)
 {
    size_t blip = blipper_state_size(BLIP_TAPS, BLIP_BUFFER_SIZE);
+
+   turbo_a_counter = 0;
+   turbo_b_counter = 0;
+   for (unsigned i = 0; i < 4; i++)
+   {
+      turbo_a_counter |= (unsigned)in[4 + i] << (8 * i);
+      turbo_b_counter |= (unsigned)in[8 + i] << (8 * i);
+   }
 
    in += AUDIO_STATE_HEADER_SIZE;
    if (use_cc_resampler)
@@ -2274,8 +2291,8 @@ bool retro_unserialize(const void *data, size_t size)
    if (serialize_size == 0)
       serialize_size = gb.stateSize();
 
-   /* With no port attached, a state of this build carries the
-    * resampler's block after the machine; an older one does not. */
+   /* With no port attached, a state of this build carries the libretro
+    * part's block after the machine; an older one does not. */
    if (size > serialize_size
          && audio_state_block((const unsigned char*)data + serialize_size,
             size - serialize_size))
@@ -2341,7 +2358,8 @@ bool retro_unserialize(const void *data, size_t size)
    if (use_cc_resampler)
       CC_init();
    audio_out_buffer_pos = 0;
-   /* A state of this build puts the resampler back as it stood. */
+   /* A state of this build puts the turbo counters and the resampler
+    * back as they stood. */
    if (audio_state)
       audio_state_load(audio_state);
 
