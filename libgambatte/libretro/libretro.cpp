@@ -2165,6 +2165,76 @@ static void link_state_load(const unsigned char *in)
 }
 #endif
 
+/* A state taken with no link port attached carries the sound resampler
+ * after the machine, as the link's block does, so that what follows a
+ * loaded state sounds as what followed the save. Little-endian:
+ *
+ *    "GBAU" | u8 resampler | its state, in a field as long as the longest */
+#define AUDIO_STATE_HEADER_SIZE 4
+#define AUDIO_STATE_CC          1
+#define AUDIO_STATE_BLIPPER     2
+
+static size_t audio_state_field_size(void)
+{
+   size_t blip = 2 * blipper_state_size(BLIP_TAPS, BLIP_BUFFER_SIZE);
+   return blip > CC_STATE_SIZE ? blip : CC_STATE_SIZE;
+}
+
+static size_t audio_state_size(void)
+{
+   return AUDIO_STATE_HEADER_SIZE + 1 + audio_state_field_size();
+}
+
+static void audio_state_save(unsigned char *out)
+{
+   size_t blip = blipper_state_size(BLIP_TAPS, BLIP_BUFFER_SIZE);
+
+   out[0] = 'G';
+   out[1] = 'B';
+   out[2] = 'A';
+   out[3] = 'U';
+   out += AUDIO_STATE_HEADER_SIZE;
+
+   memset(out, 0, 1 + audio_state_field_size());
+   if (use_cc_resampler)
+   {
+      out[0] = AUDIO_STATE_CC;
+      CC_save_state(out + 1);
+   }
+   else if (resampler_l && resampler_r)
+   {
+      out[0] = AUDIO_STATE_BLIPPER;
+      blipper_save_state(resampler_l, out + 1);
+      blipper_save_state(resampler_r, out + 1 + blip);
+   }
+}
+
+/* Whether the 'len' bytes at 'in' are the resampler's block. */
+static bool audio_state_block(const unsigned char *in, size_t len)
+{
+   return len == audio_state_size()
+       && in[0] == 'G' && in[1] == 'B' && in[2] == 'A' && in[3] == 'U';
+}
+
+/* A block saved under the other resampler has nothing for this one,
+ * which stays as the load has just started it. */
+static void audio_state_load(const unsigned char *in)
+{
+   size_t blip = blipper_state_size(BLIP_TAPS, BLIP_BUFFER_SIZE);
+
+   in += AUDIO_STATE_HEADER_SIZE;
+   if (use_cc_resampler)
+   {
+      if (in[0] == AUDIO_STATE_CC)
+         CC_load_state(in + 1);
+   }
+   else if (in[0] == AUDIO_STATE_BLIPPER && resampler_l && resampler_r)
+   {
+      blipper_load_state(resampler_l, in + 1);
+      blipper_load_state(resampler_r, in + 1 + blip);
+   }
+}
+
 size_t retro_serialize_size(void)
 {
    if (serialize_size == 0)
@@ -2173,7 +2243,7 @@ size_t retro_serialize_size(void)
    if (link_ports.attached())
       return serialize_size + link_state_size();
 #endif
-   return serialize_size;
+   return serialize_size + audio_state_size();
 }
 
 bool retro_serialize(void *data, size_t size)
@@ -2185,8 +2255,12 @@ bool retro_serialize(void *data, size_t size)
    gb.saveState(data);
 #if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
    if (link_ports.attached())
+   {
       link_state_save((unsigned char*)data + size - link_state_size());
+      return true;
+   }
 #endif
+   audio_state_save((unsigned char*)data + size - audio_state_size());
    return true;
 }
 
@@ -2195,8 +2269,23 @@ bool retro_unserialize(const void *data, size_t size)
    if (!data)
       return false;
 
+   const unsigned char *audio_state = NULL;
+
+   if (serialize_size == 0)
+      serialize_size = gb.stateSize();
+
+   /* With no port attached, a state of this build carries the
+    * resampler's block after the machine; an older one does not. */
+   if (size > serialize_size
+         && audio_state_block((const unsigned char*)data + serialize_size,
+            size - serialize_size))
+   {
+      audio_state = (const unsigned char*)data + serialize_size;
+      size = serialize_size;
+   }
+
 #if defined(HAVE_NETWORK) && !defined(DUAL_MODE)
-   size_t gb_size = retro_serialize_size();
+   size_t gb_size = serialize_size + (link_ports.attached() ? link_state_size() : 0);
    const unsigned char *link_state = NULL;
 
    /* While a port is attached a state is the machine's with the link's
@@ -2252,6 +2341,9 @@ bool retro_unserialize(const void *data, size_t size)
    if (use_cc_resampler)
       CC_init();
    audio_out_buffer_pos = 0;
+   /* A state of this build puts the resampler back as it stood. */
+   if (audio_state)
+      audio_state_load(audio_state);
 
    /* The state carries the frame pacing, so the frames that follow
     * run or repeat as they did after the save; one written before
